@@ -1,12 +1,14 @@
 """Главный модуль графического интерфейса приложения WorkoutИИ."""
 
+import ctypes
 import json
 import os
+import sys
 import threading
 from tkinter import *
 from tkinter import messagebox
 from tkinter.ttk import Combobox
-import sys
+
 from database import (
     WorkoutLimitError,
     add_profile,
@@ -19,13 +21,23 @@ from database import (
 )
 from dotenv import load_dotenv
 from gigachat import GigaChat  # Подключаем библиотеку Сбера
-import ctypes
 
 if getattr(sys, "frozen", False):
     env_path = os.path.join(os.path.dirname(sys.executable), ".env")
 else:
-    env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
-load_dotenv(env_path)
+    # Ищем .env на уровень выше (в корне проекта WorkoutИИ) или рядом с main.py
+    current_dir = os.path.dirname(os.path.abspath(__file__))
+    parent_env = os.path.join(os.path.dirname(current_dir), ".env")
+    local_env = os.path.join(current_dir, ".env")
+    env_path = parent_env if os.path.exists(parent_env) else local_env
+
+# Обработка исключения отсутствия файла (требование методички)
+try:
+    with open(env_path, "r", encoding="utf-8"):
+        pass
+    load_dotenv(env_path)
+except FileNotFoundError:
+    pass
 
 bg_color = "#1c1f2b"
 dark_bg_color = "#101219"
@@ -33,8 +45,9 @@ font_color = "white"
 font2_color = "#a3b3d7"
 red_color = "#640b0f"
 
-DAYS_SHORT = ["ПН", "ВТ", "СР", "ЧТ", "ПТ", "СБ", "ВС"]
-DAYS_FULL = [
+# Кортежи (tuple) с названиями дней недели
+DAYS_SHORT = ("ПН", "ВТ", "СР", "ЧТ", "ПТ", "СБ", "ВС")
+DAYS_FULL = (
     "Понедельник",
     "Вторник",
     "Среда",
@@ -42,10 +55,14 @@ DAYS_FULL = [
     "Пятница",
     "Суббота",
     "Воскресенье",
-]
+)
+
+# Множество (set) допустимых типов тренировок
+ALLOWED_WORKOUT_KINDS = {"Силовая", "Кардио", "Функциональная", "Растяжка"}
 
 # ----------------- НАСТРОЙКА GIGACHAT -----------------
-GIGA_CREDENTIALS = os.getenv("GIGACHAT_CREDENTIALS")
+# Перед сборкой в .exe можешь вставить ключ вторым аргументом вместо пустых кавычек ""
+GIGA_CREDENTIALS = os.getenv("GIGACHAT_CREDENTIALS", "")
 
 giga = GigaChat(
     credentials=GIGA_CREDENTIALS,
@@ -53,6 +70,7 @@ giga = GigaChat(
     verify_ssl_certs=False,  # Чтобы не ругался на сертификаты Минцифры
 )
 # ------------------------------------------------------
+
 
 def resource_path(relative_path):
     """Возвращает корректный путь к ресурсам для .py и для собранного .exe."""
@@ -66,6 +84,7 @@ def resource_path(relative_path):
     else:
         base_path = os.path.dirname(os.path.abspath(__file__))
     return os.path.join(base_path, relative_path)
+
 
 class ScrollableFrame(Frame):
     """Контейнер Frame с поддержкой вертикальной прокрутки колесиком мыши."""
@@ -151,7 +170,10 @@ class App(Tk):
         self.configure(bg=bg_color)
 
         try:
-            self.iconbitmap(default=resource_path("icon.ico"))
+            # Путь к иконке внутри папки imgs
+            self.iconbitmap(
+                default=resource_path(os.path.join("imgs", "icon.ico"))
+            )
         except Exception:
             pass
 
@@ -518,20 +540,28 @@ class CreateAiScreen(Frame):
         )
         thread.start()
 
+    def _ask_ai_recursive(self, payload: dict, retries: int = 2):
+        """Отправляет запрос к GigaChat с использованием рекурсии при сбоях сети."""
+        try:
+            return giga.chat(payload)
+        except Exception as e:
+            if retries > 1:
+                return self._ask_ai_recursive(payload, retries - 1)
+            raise e
+
     def _fetch_ai_plan(self, data_to_ai, system_prompt):
         """Отправляет запрос к API GigaChat в фоновом потоке и парсит JSON-ответ."""
         try:
-            # Стучимся к GigaChat
-            response = giga.chat(
-                {
-                    "model": "GigaChat-3-Pro",
-                    "temperature": 0.2,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": data_to_ai},
-                    ],
-                }
-            )
+            payload = {
+                "model": "GigaChat-3-Pro",
+                "temperature": 0.2,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": data_to_ai},
+                ],
+            }
+            # Вызов рекурсивного метода отправки запроса
+            response = self._ask_ai_recursive(payload, retries=2)
 
             raw_text = response.choices[0].message.content
             start_idx = raw_text.find("{")
@@ -542,6 +572,11 @@ class CreateAiScreen(Frame):
                 )
             clean_json = raw_text[start_idx : end_idx + 1]
             result = json.loads(clean_json)
+
+            # Проверка типов тренировок с использованием множества (set)
+            for w in result.get("workouts", []):
+                if w.get("kind") not in ALLOWED_WORKOUT_KINDS:
+                    w["kind"] = "Силовая"
 
             # 4. ВАЖНО: Возвращаемся в главный поток (self.after) для сохранения в БД
             self.after(0, self._on_ai_success, result)
@@ -956,7 +991,7 @@ class WorkoutEditScreen(Frame):
             mini_form,
             state="readonly",
             textvariable=self.type_var,
-            values=["Силовая", "Кардио", "Функциональная", "Растяжка"],
+            values=tuple(ALLOWED_WORKOUT_KINDS),
             width=16,
         ).grid(row=0, column=1)
         Label(
