@@ -4,7 +4,6 @@ import os
 import sqlite3
 import sys
 
-# Абсолютный путь к БД: файл всегда лежит рядом со скриптом
 if getattr(sys, "frozen", False):
     BASE_DIR = os.path.dirname(sys.executable)
 else:
@@ -14,29 +13,50 @@ DB_PATH = os.path.join(BASE_DIR, "workoutAI.db")
 
 conn = sqlite3.connect(DB_PATH, check_same_thread=False)
 conn.execute("PRAGMA foreign_keys = ON")
-conn.row_factory = sqlite3.Row  # доступ к колонкам по именам
+conn.row_factory = sqlite3.Row
 cursor = conn.cursor()
+
 
 cursor.execute(
     """
-    CREATE TABLE IF NOT EXISTS profile (
+    CREATE TABLE IF NOT EXISTS users (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        name TEXT NOT NULL
+        name TEXT NOT NULL UNIQUE,
+        is_current INTEGER NOT NULL DEFAULT 0 CHECK(is_current IN (0, 1)),
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
     )
 """
 )
 
 cursor.execute(
     """
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_users_one_current
+    ON users(is_current) WHERE is_current = 1
+"""
+)
+
+
+cursor.execute(
+    """
     CREATE TABLE IF NOT EXISTS workouts (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
         day_of_week INTEGER NOT NULL CHECK(day_of_week BETWEEN 0 AND 6),
         order_in_day INTEGER NOT NULL,
         kind TEXT NOT NULL,
         status TEXT DEFAULT 'planned' CHECK(status IN ('planned', 'done')),
-        UNIQUE(day_of_week, order_in_day)
+        UNIQUE(user_id, day_of_week, order_in_day),
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     )
 """
+)
+
+cursor.execute(
+    "CREATE INDEX IF NOT EXISTS idx_workouts_user ON workouts(user_id)"
+)
+cursor.execute(
+    "CREATE INDEX IF NOT EXISTS idx_workouts_user_day "
+    "ON workouts(user_id, day_of_week)"
 )
 
 cursor.execute(
@@ -53,34 +73,96 @@ cursor.execute(
     )
 """
 )
+cursor.execute(
+    "CREATE INDEX IF NOT EXISTS idx_exercises_workout "
+    "ON exercises(workout_id)"
+)
 conn.commit()
 
 
 class WorkoutLimitError(Exception):
     """Исключение при попытке добавить больше 2 тренировок в один день."""
-
     pass
 
 
-def add_profile(username):
-    """Создает профиль пользователя с указанным именем в БД."""
-    cursor.execute("INSERT INTO profile (name) VALUES (?)", (username,))
+# --- Внутренние помощники -------------------------------------------------
+def _get_current_user_id():
+    """Возвращает id активного пользователя или None, если никто не вошёл."""
+    cursor.execute("SELECT id FROM users WHERE is_current = 1 LIMIT 1")
+    row = cursor.fetchone()
+    return row["id"] if row else None
+
+
+# --- Пользователи ---------------------------------------------------------
+def add_user(username):
+    """
+    Вход/регистрация пользователя по имени.
+
+    Если аккаунт с таким именем уже есть — делает его активным.
+    Если нет — создаёт новый и сразу делает активным.
+    Возвращает id пользователя.
+    """
+    username = username.strip()
+    if not username:
+        raise ValueError("Имя пользователя не может быть пустым")
+
+    cursor.execute("SELECT id FROM users WHERE name = ?", (username,))
+    row = cursor.fetchone()
+
+    # Снимаем флаг "текущего" со всех — новый станет единственным.
+    cursor.execute("UPDATE users SET is_current = 0")
+
+    if row:
+        user_id = row["id"]
+        cursor.execute(
+            "UPDATE users SET is_current = 1 WHERE id = ?", (user_id,)
+        )
+    else:
+        cursor.execute(
+            "INSERT INTO users (name, is_current) VALUES (?, 1)",
+            (username,),
+        )
+        user_id = cursor.lastrowid
+
     conn.commit()
+    return user_id
 
 
 def get_user():
-    """Возвращает имя пользователя из БД или None, если профиль не создан."""
-    cursor.execute("SELECT name FROM profile ORDER BY id LIMIT 1")
+    """Возвращает имя активного пользователя или None, если никто не вошёл."""
+    cursor.execute("SELECT name FROM users WHERE is_current = 1 LIMIT 1")
     row = cursor.fetchone()
     return row["name"] if row else None
 
 
-def get_week():
-    """Возвращает количество тренировок на каждый день недели (список из 7 чисел)."""
+def get_users():
+    """Возвращает список всех аккаунтов: [{'id', 'name', 'is_current'}, ...]."""
+    cursor.execute("SELECT id, name, is_current FROM users ORDER BY id")
+    return [dict(r) for r in cursor.fetchall()]
+
+
+def set_current_user(user_id):
+    """Делает указанного пользователя активным (для будущего экрана переключения)."""
+    cursor.execute("UPDATE users SET is_current = 0")
     cursor.execute(
-        "SELECT day_of_week, COUNT(*) AS count FROM workouts GROUP BY day_of_week"
+        "UPDATE users SET is_current = 1 WHERE id = ?", (user_id,)
     )
+    conn.commit()
+
+
+# --- Тренировки -----------------------------------------------------------
+def get_week():
+    """Количество тренировок по дням недели у текущего пользователя."""
+    user_id = _get_current_user_id()
     counts = [0] * 7
+    if user_id is None:
+        return counts
+
+    cursor.execute(
+        "SELECT day_of_week, COUNT(*) AS count FROM workouts "
+        "WHERE user_id = ? GROUP BY day_of_week",
+        (user_id,),
+    )
     for row in cursor.fetchall():
         counts[row["day_of_week"]] = row["count"]
     return counts
@@ -88,13 +170,18 @@ def get_week():
 
 def get_day(day_of_week):
     """
-    Возвращает тренировки выбранного дня в виде списка словарей:
-    {'id', 'order_in_day', 'kind', 'status', 'exercises': [{'name','sets','reps','weight','order_num'}, ...]}
+    Тренировки выбранного дня текущего пользователя:
+    [{'id', 'order_in_day', 'kind', 'status',
+      'exercises': [{'name','sets','reps','weight','order_num'}, ...]}, ...]
     """
+    user_id = _get_current_user_id()
+    if user_id is None:
+        return []
+
     cursor.execute(
         "SELECT id, order_in_day, kind, status FROM workouts "
-        "WHERE day_of_week = ? ORDER BY order_in_day",
-        (day_of_week,),
+        "WHERE day_of_week = ? AND user_id = ? ORDER BY order_in_day",
+        (day_of_week, user_id),
     )
     workouts = cursor.fetchall()
 
@@ -113,36 +200,47 @@ def get_day(day_of_week):
 
 def save_workout(workout_id, day_of_week, kind, status, exercises):
     """
-    Атомарно сохраняет или обновляет тренировку вместе со списком упражнений.
-    При возникновении ошибки откатывает транзакцию.
+    Атомарно сохраняет/обновляет тренировку вместе со списком упражнений.
+    При ошибке откатывает транзакцию.
     """
+    user_id = _get_current_user_id()
+    if user_id is None:
+        raise RuntimeError("Нет активного пользователя")
+
     try:
         if workout_id:
+            # UPDATE ограничен текущим юзером — чужую тренировку не тронуть.
             cursor.execute(
-                "UPDATE workouts SET kind = ?, status = ? WHERE id = ?",
-                (kind, status, workout_id),
+                "UPDATE workouts SET kind = ?, status = ? "
+                "WHERE id = ? AND user_id = ?",
+                (kind, status, workout_id, user_id),
             )
             cursor.execute(
                 "DELETE FROM exercises WHERE workout_id = ?", (workout_id,)
             )
         else:
             cursor.execute(
-                "SELECT COUNT(*) AS count FROM workouts WHERE day_of_week = ?",
-                (day_of_week,),
+                "SELECT COUNT(*) AS count FROM workouts "
+                "WHERE day_of_week = ? AND user_id = ?",
+                (day_of_week, user_id),
             )
             if cursor.fetchone()["count"] >= 2:
                 raise WorkoutLimitError("Больше 2 тренировок в день нельзя")
 
             cursor.execute(
-                "INSERT INTO workouts (day_of_week, order_in_day, kind, status) "
-                "VALUES (?, (SELECT COALESCE(MAX(order_in_day), 0) + 1 FROM workouts WHERE day_of_week = ?), ?, ?)",
-                (day_of_week, day_of_week, kind, status),
+                "INSERT INTO workouts "
+                "(user_id, day_of_week, order_in_day, kind, status) "
+                "VALUES (?, ?, "
+                "(SELECT COALESCE(MAX(order_in_day), 0) + 1 FROM workouts "
+                " WHERE day_of_week = ? AND user_id = ?), ?, ?)",
+                (user_id, day_of_week, day_of_week, user_id, kind, status),
             )
             workout_id = cursor.lastrowid
 
         for i, ex in enumerate(exercises):
             cursor.execute(
-                "INSERT INTO exercises (workout_id, name, sets, reps, weight, order_num) "
+                "INSERT INTO exercises "
+                "(workout_id, name, sets, reps, weight, order_num) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (
                     workout_id,
@@ -162,12 +260,21 @@ def save_workout(workout_id, day_of_week, kind, status, exercises):
 
 
 def clean_week():
-    """Полностью очищает расписание тренировок на неделю."""
-    cursor.execute("DELETE FROM workouts")
+    """Очищает расписание текущего пользователя (других юзеров не трогает)."""
+    user_id = _get_current_user_id()
+    if user_id is None:
+        return
+    cursor.execute("DELETE FROM workouts WHERE user_id = ?", (user_id,))
     conn.commit()
 
 
 def delete_workout(workout_id):
-    """Удаляет тренировку по её ID (упражнения удаляются каскадно)."""
-    cursor.execute("DELETE FROM workouts WHERE id = ?", (workout_id,))
+    """Удаляет тренировку по ID (только свою, упражнения — каскадом)."""
+    user_id = _get_current_user_id()
+    if user_id is None:
+        return
+    cursor.execute(
+        "DELETE FROM workouts WHERE id = ? AND user_id = ?",
+        (workout_id, user_id),
+    )
     conn.commit()
